@@ -1,0 +1,30 @@
+name: Publish Shafa AutoSeller
+on:
+  push:
+    branches: [main]
+    paths: [release.txt]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify package and create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          download() {
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$1?ref=$GITHUB_SHA" > "$1"
+          }
+          download release.txt
+          read -r version digest < release.txt
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $digest =~ ^[a-f0-9]{64}$ ]]
+          file="Shafa-update-$version.zip"
+          download "$file"
+          echo "$digest  $file" | sha256sum --check
+          [[ "$(unzip -p "$file" VERSION)" == "$version" ]]
+          gh release create "v$version" "$file" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Shafa AutoSeller $version" --notes "Windows update for Shafa AutoSeller 0.14.13 or later." 
