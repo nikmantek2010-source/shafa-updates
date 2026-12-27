@@ -13,7 +13,7 @@ FILE='abcd90000.jpg'
 ORIG=CDN+'uploads/'+FILE
 THUMB=CDN+'thumbs/800/'+FILE+'.webp'
 def product():
-    return supply.avrow(supply.AVROOT+'/products/10101',['','Штани Essentials Сірі','100','1300','S - 0\nM - 1\nL - 2\nXL - 2'],THUMB)
+    return supply.avrow(supply.AVROOT+'/products/10101',['','Штаны котоновые Essentials Серые','100','1300','S - 0\nM - 1\nL - 2\nXL - 2'],THUMB)
 def detail():
     return dict(images=[ORIG],tables=[[['Дроп. ціна:', '1 300 грн']],[['ВАРІАЦІЯ','НАЯВНІСТЬ','ЗАМОВИТИ'],['S','0',''],['M','1',''],['L','2',''],['XL','2','']]])
 def card(i,t):return ['https://shafa.ua/uk/item/'+str(i)+'-demo',t]
@@ -66,7 +66,7 @@ class Guard(TestCase):
         with self.assertRaisesRegex(Stop,'незавершённая'):s.reserve('another','create','a',10,evidence={'owner':'test'})
     def test_dom(self):
         script="""global.location=new URL('https://shafa.ua/uk/my/clothes/active')
-        function node(link,innerText){return Object.assign(new URL(link,location),{innerText,closest:()=>null,getClientRects:()=>[1]})}
+        function node(link,innerText){return Object.assign(new URL(link,location),{innerText,closest:sel=>innerText==='Куртка синя'&&sel.includes('footer')?{}:null,querySelector:()=>null,getClientRects:()=>[1]})}
         const document={querySelector:()=>null,links:[node('/uk/my/clothes/active','Активні\\n1'),node('/uk/my/clothes/inactive','Деактивовані 10'),
           node('/uk/item/100005-demo','Заповнено на 76%'),node('/uk/item/100005-demo','Куртка синя'),node('/uk/my/clothes/active?page=2','2')]}
         process.stdout.write(JSON.stringify(("""+cabinet.READ+""")()))"""
@@ -74,6 +74,8 @@ class Guard(TestCase):
         counts,batch=cabinet.unpack(raw)
         self.assertEqual(counts,dict(active=1,inactive=10))
         self.assertEqual(batch,{'100005':'Куртка синя'})
+        disagreement=dict(raw,items=raw['items']+[card(100005,'Інший товар')])
+        self.assertRaises(Stop,cabinet.unpack,disagreement)
         self.assertEqual(cabinet.page_number(raw['pages'][0],cabinet.ROOT+'/active'),2)
     def context(self,responses):
         ctx=MagicMock()
@@ -165,3 +167,26 @@ class Guard(TestCase):
         self.assertEqual(s.ad(gid)['id'],'1000901')
         self.assertEqual(s.counts(),(1,1))
         self.assertEqual(s.db.execute("pragma quick_check").fetchone()[0],"ok")
+
+    def test_persistent_profile_separate_from_permission(self):
+        from autoseller.control import Control
+        ctrl=Control(self.path)
+        try:
+            self.assertIsNone(ctrl.edge.profile)
+            with patch.object(supply,'one_request',side_effect=Stop('invalid')):
+                self.assertRaises(Stop,ctrl.api,'supply_once',dict(keepLogin=True))
+            self.assertIsNone(ctrl.edge.profile)
+            with patch.object(supply,'one_request',return_value={}),patch.object(ctrl,'enqueue',return_value={}):
+                ctrl.api('supply_once',dict(keepLogin=True))
+                self.assertEqual(ctrl.edge.profile,self.path/'edge-shafa')
+        finally:ctrl.close()
+        ctrl=Control(self.path)
+        try:
+            self.assertEqual(ctrl.edge.profile,self.path/'edge-shafa')
+            self.assertFalse(ctrl.supply_watch)
+            self.assertFalse(ctrl.catalog_policy)
+            self.assertFalse(ctrl.running)
+            with patch.object(supply,'one_request',return_value={}),patch.object(ctrl,'enqueue',return_value={}):
+                ctrl.api('supply_once',dict(keepLogin=False))
+                self.assertIsNone(ctrl.edge.profile)
+        finally:ctrl.close()
