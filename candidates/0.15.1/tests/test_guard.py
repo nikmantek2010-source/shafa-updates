@@ -190,3 +190,41 @@ class Guard(TestCase):
                 ctrl.api('supply_once',dict(keepLogin=False))
                 self.assertIsNone(ctrl.edge.profile)
         finally:ctrl.close()
+
+class BrandLookup(TestCase):
+    def setUp(self):
+        self.page=MagicMock(url='https://shafa.ua/uk/new')
+        self.abort=threading.Event()
+        self.box=self.page.locator.return_value
+        self.box.count.return_value=1
+        self.box.input_value.return_value=''
+        self.option=self.box.and_.return_value
+        self.option.count.return_value=1
+    def act(self,op):
+        return prefill._native_brand(self.page,self.abort,dict(status=op,label='essentials'),'test','Essentials')
+    def test_real_input_readback(self):
+        self.assertEqual(self.act('fillBrand')['status'],'pendingBrand')
+        self.box.fill.assert_called_once_with('Essentials',timeout=2000)
+        self.assertEqual(self.act('clickBrand')['status'],'changed')
+        match=self.page.get_by_role.call_args.kwargs['name']
+        self.assertTrue(match.fullmatch('Essentials'))
+        for label in ('Liv Essentials','Pretty Essentials','Essentials kids','ESSENTIALS 2'):
+            self.assertFalse(match.fullmatch(label))
+        self.option.click.assert_called_once()
+    def test_option_replaced(self):
+        for n in [0,2]:
+            self.option.count.return_value=n
+            self.assertEqual(self.act('clickBrand')['reason'],'option_changed')
+        self.option.click.assert_not_called()
+    def test_stops(self):
+        self.box.input_value.return_value='Polo'
+        self.assertEqual(self.act('fillBrand')['reason'],'box_changed')
+        self.box.fill.assert_not_called()
+        self.option.click.side_effect=TimeoutError
+        self.assertEqual(self.act('clickBrand')['reason'],'click_unconfirmed')
+        self.abort.set()
+        self.assertRaises(Stop,self.act,'clickBrand')
+        self.option.click.assert_called_once()
+        self.abort.clear()
+        self.page.url='https://example.org/uk/new'
+        self.assertRaises(Stop,self.act,'fillBrand')
