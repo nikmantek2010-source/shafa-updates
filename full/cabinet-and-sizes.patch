@@ -1,0 +1,315 @@
+--- a/autoseller/cabinet.py
++++ b/autoseller/cabinet.py
+@@ -136,3 +136,64 @@
+                 (new<=old or old<=new or len(old&new)/len(old|new)>=0.8)) or (
+                     min(len(name),len(title))>=9 and SequenceMatcher(None,norm(name),norm(title)).ratio()>=.88):
+                 return aid,state
++
++def store_snapshot(s,owner,counts,rows,abort):
++    """Only add unseen IDs. A cabinet listing grants no management or relisting rights."""
++    from .store import ts
++    from collections import Counter
++    observed=Counter(st for st,_ in rows.values())
++    if (set(counts)!=set(STATES) or set(observed)-set(STATES) or
++        any(type(counts[k]) is not int or counts[k]!=observed[k] for k in STATES)):
++        raise Stop(INCOMPLETE)
++    clean=[]
++    for aid,(st,title) in rows.items():
++        if not re.fullmatch(r'[1-9][0-9]{4,13}',aid) or not norm(title) or len(title)>250:
++            raise Stop(INCOMPLETE)
++        clean.append((aid,'https://shafa.ua/uk/item/'+aid,title.strip(),int(st=='active')))
++    with s.lock:
++        check(abort)
++        if not owner or owner!=s.get('shafa_owner'):raise Stop('Магазин изменился. Сверка отменена.')
++        if s.db.execute("SELECT 1 FROM jobs WHERE status IN ('reserved','uncertain') LIMIT 1").fetchone():
++            raise Stop('Сначала проверьте незавершённую отправку. Данные сохранены без изменений.')
++        known={r['id'] for r in s.ads()}
++        missing=[r for r in clean if r[0] not in known]
++        # Keep absent IDs and all previous bindings as duplicate guards.
++        if missing:s.backup(rotate=False)
++        with s.db:
++            check(abort)
++            s.db.executemany("INSERT INTO adverts(id,url,title,active,managed,sku,photo,color,source_id) VALUES(?,?,?,?,0,'','','','')",missing)
++            s.put('cabinet_snapshot',dict(owner=owner,at=ts(),counts=counts,states={k:v[0] for k,v in rows.items()}))
++            check(abort)
++            note=f'Проверено на Shafa · {len(rows)}. Добавлено для защиты от дублей · {len(missing)}. Нет в текущем списке · {len(known-rows.keys())}.'
++            s.log('match',note)
++        return note
++
++def reconcile(c,owner):
++    from . import site_run,shafa_listing
++    def run(edge):
++        def progress(phase,text):c.message=text
++        driver=site_run.Driver(edge,c.abort,progress)
++        driver.job={'owner':owner}
++        try:
++            driver.session()
++            progress('verify','Сверяю шесть разделов «Мої речі». Ничего не публикую.')
++            counts,rows=scan(edge.ctx,c.abort)
++            check(c.abort)
++            public=edge.browser.new_context(locale='uk-UA',accept_downloads=False)
++            try:
++                expected={int(aid) for aid,(state,_) in rows.items() if state=='active'}
++                shafa_listing.storefront(public,owner,snapshot=True,expected_ids=expected)
++            finally:public.close()
++            check(c.abort)
++            if not driver.evaluate('owner').get('ok'):raise Stop(INCOMPLETE)
++            return store_snapshot(c.store,owner,counts,rows,c.abort)
++        finally:
++            # Close only our own empty verification page, never a login page or a user draft.
++            if driver.page and not driver.page.is_closed():
++                try:
++                    from . import prefill
++                    if prefill.form_url(driver.page.url):
++                        state=prefill.invoke(driver.page,c.abort,'ready')
++                        if state.get('status')=='ready' and state.get('occupied') is False:driver.page.close()
++                except Exception:pass
++    c.message=c.edge.run(run)
+--- a/autoseller/channel.py
++++ b/autoseller/channel.py
+@@ -26,6 +26,8 @@
+             parsed=[]
+             for t in tokens:
+                 t=re.sub(r'\s*[-–—]\s*','-',t.strip(' .'))
++                # Keep one numeric range per variant. Parenthesised letters are aliases, not extra stock.
++                t=re.sub(r'^(\d{2,3}-\d{2,3})\s*\((?:X{0,2}S|M|X{0,3}L|[2-7]XL)(?:-(?:X{0,2}S|M|X{0,3}L|[2-7]XL))?\)$',r'\1',t,flags=re.I)
+                 sz=size(t)
+                 if not sz or '(' in t or (sz.isdigit() and not 15<=int(sz)<=220):break
+                 if '-' in sz:
+--- a/autoseller/control.py
++++ b/autoseller/control.py
+@@ -200,6 +200,9 @@
+         s = self.store
+         cfg = self.config()
+         ads = s.ads()
++        scan=s.get("cabinet_snapshot",{})
++        if scan and scan.get("owner")==s.get("shafa_owner"):
++            for ad in ads:ad["last_state"]=scan["states"].get(ad["id"],"absent")
+         linked = {a["gid"]: a for a in ads if a["gid"]}
+         pending = {r["gid"] for r in s.db.execute("SELECT gid FROM jobs WHERE status='uncertain'")}
+         items = []
+@@ -250,7 +253,7 @@
+             delta=s.delta(),
+             items=items,
+             settings=cfg,
+-            ads=ads,
++            ads=ads,cabinet_at=scan.get("at","") if scan.get("owner")==s.get("shafa_owner") else "",
+             events=events,
+             errors=s.db.execute(
+                 "SELECT count(*) FROM log WHERE kind='error' AND substr(at,1,10)=?",
+@@ -621,6 +624,14 @@
+                 raise Stop("Дождитесь завершения операции или нажмите «Стоп».")
+             if self.stage and cmd not in ("confirm", "cancel"):
+                 raise Stop("Подтвердите или отмените открытую форму.")
++            if cmd=="cabinet_sync":
++                owner=s.get("shafa_owner")
++                if not owner or b.get("owner")!=owner:raise Stop("Сначала сверьте ник магазина.")
++                if self.trial or self.running or self.catalog_policy or (self.supply_watch and self.supply_watch.get('send')):
++                    raise Stop("Сначала приостановите отправку и закройте проверку товара.")
++                if s.db.execute("SELECT 1 FROM jobs WHERE status IN ('reserved','uncertain') LIMIT 1").fetchone():
++                    raise Stop("Сначала проверьте незавершённую отправку.")
++                return self.enqueue(cmd,dict(owner=owner))
+             if cmd=="supply_own":
+                 if self.trial:raise Stop("Завершите проверку открытой формы.")
+                 return supply.add_own(self,b)
+@@ -1088,6 +1099,14 @@
+                     self.message=str(exc) if isinstance(exc,Stop) else 'Выберите result.json из папки экспорта с фотографиями.'
+                 finally:self.busy=''
+                 continue
++            if cmd=="cabinet_sync":
++                from . import cabinet
++                try:cabinet.reconcile(self,b["owner"])
++                except Exception as exc:
++                    self.message=str(exc) if isinstance(exc,Stop) else cabinet.INCOMPLETE
++                    s.note("error",self.message)
++                finally:self.busy=""
++                continue
+             if cmd=="supply_once":
+                 try:supply.send_one(self,b)
+                 except Exception as exc:
+@@ -1100,6 +1119,7 @@
+                     supply.sync(self,b)
+                     prefill.check(self.abort)
+                     if b.get("send"):supply.publish(self,b["policy"])
++                    else:self.message+=" Только чтение. Отправка на Shafa выключена."
+                 except Exception as exc:
+                     self.message=str(exc) if isinstance(exc,Stop) else "Не завершена сверка поставщиков · "+type(exc).__name__
+                     with self.lock:
+--- a/autoseller/store.py
++++ b/autoseller/store.py
+@@ -386,7 +386,7 @@
+             self.log("edit", "Карточка сохранена. Подтверждение сброшено", gid)
+             return self.read(gid)[2]
+ 
+-    def backup(self):
++    def backup(self,*,rotate=True):
+         with self.lock:
+             bdir = self.home / "backup"
+             bdir.mkdir(exist_ok=True)
+@@ -394,7 +394,7 @@
+             with sqlite3.connect(dest) as to:
+                 self.db.backup(to)
+             to.close()
+-            for f in sorted(bdir.glob("*.db"))[:-10]:
++            for f in (sorted(bdir.glob("*.db"))[:-10] if rotate else []):
+                 f.unlink(missing_ok=True)
+             return dest
+ 
+--- a/autoseller/supply.py
++++ b/autoseller/supply.py
+@@ -51,9 +51,18 @@
+         token=fp([key,num,title,body,price,qty,fields,[urlsplit(x).path for x in pics] if key==AV else len(pics)]),**fields)
+ 
+ def headline(title,body):
++    # A price or restock banner often precedes the actual garment in kids' posts.
++    if re.match(r'^(?:отримали поповнення|поповнення розмірів|знову в наявності)\b', title,re.I):
++        title='Ціна'
+     if not re.match(r'^(?:ц[іе]на|дроп|акц[іи]я|спецц[іе]на|(?:новорічний\s+)?розпродаж)\b',title,re.I):return title
+     for line in body.splitlines():
+         name=re.sub(r'^[^A-Za-zА-Яа-яІЇЄієї]+','',line).strip()
++        if re.search(r'довжина|ширина|заміри|грн|₴|дроп|https?://|ц[іе]на|@',name,re.I):continue
++        name=re.sub(r'^в наявності\s+','',name,flags=re.I)
++        if re.match(r'^блискуча колекція туфель для дівчаток\b',name,re.I):return 'Туфлі для дівчаток'
++        if re.match(r'^улюблена моделька утеплених джинсів\b',name,re.I):return 'Утеплені джинси'
++        garment=re.match(r'^(?:(?:неймовірна|ніжна|ніжні|улюблена|стильна|стильний|стильні|вишуканий|та|водночас|зручний|тепла|дитяча|дитячі|базова|утеплена|утеплені|топові|зимов[аі]|святкова)\s+){0,6}(сукня|туфельки|костюмчик|костюм|штани|штанці|джинси|кофта|піжама|худі|светр|сорочка|плаття|куртка|черевички|уги)\b',name,re.I)
++        if garment and garment.start(1)>0:return name[:garment.end()]
+         if re.match(r'^(?:(?:дитяч|підлітков|жіноч|чоловіч|велюров|тепл)\w*\s+){0,2}(?:сукня|костюм|худі|джинси|футболка|штани|куртка|піжама|шорти|світшот|кардиган|пуховик|з[іи]п-худі|лонгслів|спідниця|светр|комбінезон|кофта|плаття)\b',name,re.I) and not re.search(r'грн|₴|дроп|https?://|ц[іе]на',name,re.I):
+             return name[:130]
+     return ''
+@@ -78,6 +87,10 @@
+             if len(matches)!=1 or not sizes or set(sizes)&tiers.keys():
+                 tiers={};break
+             tiers.update({sz:int(matches[0]) for sz in sizes})
++    if key=='angel_clotheskids' and not r['sizes']:
++        # Sizes from the measurement table are hints only. A dual length is not a single measurement.
++        labels=re.findall(r'^\s*((?:[6-9]\d|1[0-8]\d))\s*[-–—]\s*довжина\s+\d{1,3}(?:/\d{1,3})?\s*(?:см)?[,;]?\s+шир(?:ина)?\s+\d{1,3}\b',body,re.I|re.M)
++        if labels and len(set(labels))==len(labels):r['sizes']=labels
+     if tiers:r['sizes']=list(tiers)
+     qty=explicit_counts(raw) if r['stock']!='out' else {}
+     if r['sizes'] and size_set(r['sizes'])!=size_set(qty):qty={}
+--- a/test_guard.py
++++ b/test_guard.py
+@@ -267,3 +267,89 @@
+         self.abort.clear()
+         self.page.url='https://example.org/uk/new'
+         self.assertRaises(Stop,self.act,'fillBrand')
++
++class MainPC(TestCase):
++    def setUp(self):
++        tmp=tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.s=Store(Path(tmp.name))
++        self.addCleanup(self.s.db.close)
++        with self.s.db:
++            self.s.put('shafa_owner','demo')
++            self.s.put('checked_ads',True)
++        self.abort=threading.Event()
++        self.rows={str(100100+i):('active' if i<2 else 'inactive',f'Куртка тип {i}') for i in range(12)}
++        self.counts=dict(dict.fromkeys(cabinet.STATES,0),active=2,inactive=10)
++
++    def save(self):
++        return cabinet.store_snapshot(self.s,'demo',self.counts,self.rows,self.abort)
++
++    def test_three_known_twelve_remote(self):
++        s=self.s
++        with s.db:
++            for aid in list(self.rows)[:3]:
++                s.db.execute("INSERT INTO adverts(id,url,title,gid,managed) VALUES(?,?,?,?,1)",(aid,'https://shafa.ua/uk/item/'+aid,'Старое имя',aid))
++        self.assertIn('дублей · 9',self.save())
++        self.assertEqual(len(s.ads()),12)
++        self.assertEqual(s.ad('100100')['title'],'Старое имя')
++        self.assertIn('дублей · 0',self.save())
++        self.assertEqual(len(s.ads()),12)
++        self.assertEqual(len(list((s.home/'backup').glob('*.db'))),1)
++        self.assertTrue(s.get('checked_ads'))
++        self.assertEqual(sum(a['managed'] for a in s.ads()),3)
++        self.assertTrue(all(not a['active'] and a['gid'] is None for a in s.ads() if not a['managed']))
++        self.assertEqual(s.db.execute('select count(*) from jobs').fetchone()[0],0)
++        self.assertEqual(s.get('cabinet_snapshot')['states']['100111'],'inactive')
++        self.assertTrue(queue_run.duplicate(s,dict(name='Куртка тип 11',sku='',id='100',pics=[]),dict(title='Куртка тип 11')))
++    def test_snapshot_fail_closed(self):
++        self.assertRaises(Stop,cabinet.store_snapshot,self.s,'other',self.counts,self.rows,self.abort)
++        self.assertRaises(Stop,cabinet.store_snapshot,self.s,'demo',dict(self.counts,active=1),self.rows,self.abort)
++        self.abort.set()
++        self.assertRaises(Stop,self.save)
++        self.abort.clear()
++        with self.s.db:self.s.db.execute("INSERT INTO jobs(gid,status) VALUES('test','uncertain')")
++        self.assertRaises(Stop,self.save)
++        self.assertFalse(self.s.ads())
++    def test_tg_measures_are_not_stock(self):
++        item=supply.post('angel_clotheskids',dict(id='991',text='Ціна - 860 грн (Дроп 730 грн )\n🔹Неймовірна ніжна сукня\nЗаміри\n100 - довжина 54/60 ширина 33\n120 - довжина 53/63 ширина 38'))
++        self.assertEqual(item['title'],'Неймовірна ніжна сукня')
++        self.assertEqual(item['sizes'],['100','120'])
++        self.assertFalse(item['qty'])
++        self.assertFalse(item['measurements'])
++        self.assertEqual(item['sale'],880)
++        item=supply.post('tvoy_click_boutique',dict(id='992',text='Костюм\nРозміри: 42-44 (S–M), 46-48 (M–L), 48-50 (L–XL)\nДроп 820 грн'))
++        self.assertEqual(item['sizes'],['42-44','46-48','48-50'])
++        self.assertFalse(item['qty'])
++        self.assertFalse(supply.values(['Розміри: 46-48 (немає)'],'size'))
++        self.assertEqual(supply.headline('Ціна','Ціна 1200\nХуді Nike'), 'Худі Nike')
++
++    def test_cabinet_sync_never_submits_and_checks_owner_twice(self):
++        from types import SimpleNamespace
++        from autoseller.control import Control
++        edge=MagicMock()
++        c=SimpleNamespace(store=self.s,abort=self.abort,edge=SimpleNamespace(run=lambda func:func(edge)))
++        with patch.object(site_run,"Driver") as drv,patch.object(cabinet,"scan",return_value=(self.counts,self.rows)),patch.object(shafa_listing,"storefront",return_value=(100101,False)) as public:
++            dr=drv.return_value
++            dr.page=None
++            dr.evaluate.return_value={"ok":False}
++            self.assertRaises(Stop,cabinet.reconcile,c,"demo")
++            self.assertFalse(self.s.ads())
++            dr.evaluate.return_value={"ok":True}
++            cabinet.reconcile(c,"demo")
++            self.assertEqual(len(self.s.ads()),12)
++            self.assertEqual(public.call_args.kwargs["expected_ids"],{100100,100101})
++            dr.commit.assert_not_called()
++            dr.prepare.assert_not_called()
++        with tempfile.TemporaryDirectory() as tmp:
++            ctrl=Control(Path(tmp))
++            try:
++                with ctrl.store.db:ctrl.store.put("shafa_owner","demo")
++                with patch.object(ctrl,"enqueue") as enqueue:
++                    self.assertRaises(Stop,ctrl.api,"cabinet_sync",dict(owner="other"))
++                    ctrl.api("cabinet_sync",dict(owner="demo"))
++                    enqueue.assert_called_once_with('cabinet_sync',dict(owner='demo'))
++            finally:ctrl.close()
++
++    def test_price_banner_is_not_product_name(self):
++        for text,expected in [('В наявності зимова куртка, унісекс','зимова куртка'),('Стильні туфельки для красунь','Стильні туфельки'),('Блискуча колекція туфель для дівчаток','Туфлі для дівчаток'),('Улюблена моделька утеплених джинсів.','Утеплені джинси'),('Класнюча новинка','')]:
++            self.assertEqual(supply.headline('ЦІНА 980 грн','ЦІНА 980 грн\n(Дроп 820 грн)\n🔹'+text),expected)
+--- a/ui/app.js
++++ b/ui/app.js
+@@ -696,17 +696,19 @@
+   );
+ }
+ function ads() {
++  const states={active:"В продаже",inactive:"Снято",reserved:"В резерве",moderated:"На модерации",declined:"Отклонено",sold:"Продано",absent:"Нет в последней сверке"};
+   return (
+     heading(
+       "Опубликованные",
+       "Сопоставление с уже существующими объявлениями",
+       tag(state.ads_checked ? "Сверка отмечена" : "Нужна сверка", state.ads_checked ? "good" : "warn"),
+     ) +
++    (state.nickname?`<section class="card stack"><div class="spread"><strong>Кабинет · ${esc(state.nickname)}</strong>${button("Сверить объявления в Edge","cabinet_sync","primary")}</div><p>Проверю все статусы и добавлю недостающие объявления в список защиты от дублей. На Shafa ничего не изменится.</p>${state.cabinet_at?"<small>Статусы на "+esc(state.cabinet_at)+"</small>":""}</section>`:"")+
+     `<div class="stack"><div class="cols"><div class="card stack"><h2>Добавить ссылку</h2>${input("url", "Адрес карточки", "", "url", 'placeholder="https://shafa.ua/uk/item/…"')}${input("title", "Название на Shafa")}<div class="twos">${input("sku", "Артикул, если есть")}${input("source_id", "ID модели, если известен")}</div>${button("Добавить для сверки", "register")}</div>
+  <div class="card stack"><h2>Список из CSV</h2><p>Загрузите активные и неактивные объявления. Пример файла лежит в папке source. Нужны столбцы url и title.</p>
+  <input type="file" id="csv" accept=".csv" aria-label="Объявления CSV">${button("Принять список", "csv")}
+  ${check("adsok", "Все прежние объявления учтены и проверены, включая снятые с продажи и ожидающие модерации.")}${button("Отметить сверку", "checked", "primary")}</div></div>
+- <div class="card tablecard"><div class="tabletitle"><h2>Список · ${state.ads.length}</h2><p>Откройте модель в каталоге и выберите существующее объявление внизу карточки.</p></div>${state.ads.length ? `<div class="scroll"><table><thead><tr><th>Товар на Shafa</th><th>Статус</th><th>Модель</th></tr></thead><tbody>${state.ads.map((a) => `<tr><td><a href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a><small>№ ${esc(a.id)}</small></td><td>${a.gid ? tag(a.active ? "Привязано" : "Снято", "good") : tag("Сверить", "warn")}</td><td>${a.gid ? a.gid.startsWith("ext-")?button(esc(a.gid),"go","ghost",'data-view="suppliers"'):button(esc(a.gid), "detail", "ghost", `data-id="${esc(a.gid)}"`) : "—"}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">Список пока пуст</div>'}</div></div>`
++ <div class="card tablecard"><div class="tabletitle"><h2>Список · ${state.ads.length}</h2><p>Откройте модель в каталоге и выберите существующее объявление внизу карточки.</p></div>${state.ads.length ? `<div class="scroll"><table><thead><tr><th>Товар на Shafa</th><th>Статус</th><th>Модель</th></tr></thead><tbody>${state.ads.map((a) => `<tr><td><a href="${esc(a.url)}" target="_blank" rel="noreferrer">${esc(a.title)}</a><small>№ ${esc(a.id)}</small></td><td>${a.last_state?tag(states[a.last_state]||"Сверить",a.last_state==="active"?"good":"warn"):a.gid ? tag(a.active ? "Привязано" : "Снято", "good") : tag("Сверить", "warn")}</td><td>${a.gid ? a.gid.startsWith("ext-")?button(esc(a.gid),"go","ghost",'data-view="suppliers"'):button(esc(a.gid), "detail", "ghost", `data-id="${esc(a.gid)}"`) : "—"}</td></tr>`).join("")}</tbody></table></div>` : '<div class="empty">Список пока пуст</div>'}</div></div>`
+   );
+ }
+ function localAv(){
+@@ -1257,6 +1259,10 @@
+     $("#panel").close();
+     detail = null;
+   }
++  if(act==="cabinet_sync"){
++    await api(act,{owner:state.nickname,panel_epoch:state.panel_epoch});
++    return refresh();
++  }
+   if (act == "go") return go(el.dataset.view);
+   if(act.startsWith("supply_"))return sourceClick(act,el);
+   if(act==="updates"||act==="updates_off"){
