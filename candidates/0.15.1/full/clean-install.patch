@@ -1,0 +1,197 @@
+--- a/autoseller/cabinet.py
++++ b/autoseller/cabinet.py
+@@ -29,7 +29,11 @@
+      items.push([a.origin+a.pathname,name||cover]);
+    }
+  }
+- return {counts,items,pages,blocked:!!document.querySelector('#challenge-form, input[type=password],iframe[src*="captcha"]')};
++ const dialog=document.querySelector('[role=dialog],dialog[open]');
++ const heading=dialog?.querySelector('h1,h2,h3,h4,[role=heading]')?.innerText?.trim();
++ const offer=!!(dialog?.getClientRects().length && ['Продавайте більше','Оновіть налаштування магазину'].includes(heading)
++     && dialog.querySelector('a[href*="/my/settings/"]'));
++ return {counts,items,pages,offer,blocked:!!document.querySelector('#challenge-form, input[type=password],iframe[src*="captcha"]')};
+ }"""
+ 
+ def unpack(raw):
+@@ -63,11 +67,19 @@
+         response=pg.goto(url,wait_until='domcontentloaded',timeout=20000)
+         if not response or response.status!=200 or pg.url.rstrip('/')!=url:raise Stop(INCOMPLETE)
+         last=None
++        closed=0
+         for _ in range(16):
+             check(abort)
+             raw=pg.evaluate(READ)
+             if pg.url.rstrip('/')!=url:raise Stop(INCOMPLETE)
+             observed,batch=unpack(raw)
++            if raw.get('offer'):
++                if closed>=2:raise Stop(INCOMPLETE)
++                pg.keyboard.press('Escape')
++                closed+=1
++                last=None
++                pg.wait_for_timeout(450)
++                continue
+             ready=set(observed)==set(STATES)
+             if ready and counts is not None and counts!=observed:
+                 raise Stop('Список объявлений изменился во время сверки. Нужна повторная проверка.')
+--- a/autoseller/supply.py
++++ b/autoseller/supply.py
+@@ -598,9 +598,15 @@
+     s=c.store
+     if c.catalog_policy or c.policy or c.running or (c.supply_watch and c.supply_watch.get('send')):
+         raise Stop('Сначала остановите автоматическую отправку и таймер XML.')
+-    owner=s.get('shafa_owner')
++    from .shafa_listing import seller_name
++    owner=seller_name(b.get('owner'))
+     trial.reviewed(s,owner)
+-    if not owner or b.get('owner')!=owner or s.get('catalog_proof')!=owner:raise Stop('Проверьте магазин.')
++    pilot=not s.get('catalog_proof')
++    if pilot:
++        if b.get('first_av') is not True or s.counts()[0] or b.get('post'):
++            raise Stop('Первая проверка Avtorik доступна отдельно, только с фото MyDrop и свободным дневным лимитом.')
++    elif s.get('shafa_owner')!=owner or s.get('catalog_proof')!=owner:
++        raise Stop('Проверьте магазин.')
+     row=live(s,b)
+     if row['key']!=AV or not automatic_fields(row) or s.ad(row['id']):raise Stop('Выберите свободную подходящую позицию Avtorik.')
+     used=s.counts()[0]
+@@ -608,7 +614,7 @@
+     if b.get('used')!=used or b.get('limit')!=limit or b.get('send') is not True:raise Stop('Обновите проверку лимита.')
+     if limit and used>=limit:raise Stop('Дневной лимит исчерпан.')
+     proof=approve(c,dict(b,automatic=False),once=True)
+-    return dict(proof=proof,policy=dict(external=True,owner=owner,limit=used+1,other=False,maintain=False))
++    return dict(proof=proof,policy=dict(external=True,first_av=pilot,owner=owner,limit=used+1,other=False,maintain=False))
+ 
+ def send_one(c,b):
+     from . import queue_run,trial,site_run,prefill
+@@ -638,6 +644,8 @@
+     with c.lock,s.db:
+         ad=s.ad(gid)
+         if not ad:raise Stop('Нет привязки. Сверьте результат перед повтором.')
++        if policy.get('first_av') and ad['managed'] and ad['active'] and s.get('shafa_owner')==policy['owner']:
++            s.put('catalog_proof',policy['owner'])
+         s.put('av_result',ad['url'])
+         c.message='Avtorik · подтверждено на Shafa · '+ad['url']
+         s.put('outcome_'+gid,c.message)
+--- a/autoseller/queue_run.py
++++ b/autoseller/queue_run.py
+@@ -64,8 +64,13 @@
+ def prepare(s,gid,owner,op,*,profile=None):
+     external=bool(profile and profile.get('external'))
+     if external:
+-        from .supply import SourceView
+-        if not isinstance(s,SourceView) or not owner or s.get('catalog_proof')!=owner or not s.get('checked_ads'):
++        from .supply import SourceView, AV
++        pilot=(isinstance(s,SourceView) and not s.get('catalog_proof') and
++               profile.get('first_av') is True and profile.get('owner')==owner and
++               profile.get('limit')==1 and profile.get('maintain') is False and
++               op=='create' and s.a.get('once') is True and not s.a.get('automatic') and
++               s.a.get('key')==AV and not s.a.get('post') and not s.counts()[0])
++        if not isinstance(s,SourceView) or not owner or (s.get('catalog_proof')!=owner and not pilot) or not s.get('checked_ads'):
+             raise Stop('Нужна сверка и контрольная публикация.')
+     elif profile:
+         from .catalog_run import verify_source
+--- a/autoseller/site_run.py
++++ b/autoseller/site_run.py
+@@ -317,6 +317,8 @@
+         return {int(k) for k,(state,_) in rows.items() if state=='active'}
+ 
+     def check_ready(self,job):
++        if job.get('av_row') and not getattr(self.edge,'browser',None):
++            raise Stop('Нет подключения к Edge для проверки кабинета и MyDrop. Отправка остановлена.')
+         if job['op']=='create' and getattr(self.edge,'browser',None):
+             job.pop('shop_before',None)
+             try:
+--- a/ui/app.js
++++ b/ui/app.js
+@@ -797,6 +797,7 @@
+       x.examples.map(y=>'<div class="spread"><span>'+esc(y.title)+'</span><small>'+esc(y.sale?money(y.sale):"Нет дроп-цены")+' · '+(y.units==null?"Уточнить остатки":y.units+" шт.")+'</small></div>').join(""):msg("Обновите данные поставщика.","warn")):"")).join("")+'</section>').join("")+
+   (last?'<section class="card stack"><h2>Последний цикл отправки · '+(last.finished===false?"не завершён · ":"")+''+esc(new Date(last.at*1000).toLocaleString())+'</h2><p>К проверке · '+last.ready+' · подтверждено новых · '+last.created+' · занято за день · '+last.used+' из '+(last.limit||"∞")+'</p>'+Object.entries(last.skipped).map(([reason,n])=>'<div>'+esc(reason)+' · '+n+'</div>').join("")+(last.failed.length?msg("Не обновлены · "+esc(last.failed.join(", ")),"warn"):"")+'</section>':"")+
+   '<section class="card stack"><p>Один профиль Shafa · три раздела. При обновлении запрашиваются только отмеченные источники. Brand4Men публикуется по XML, чтобы исключить повтор по посту.</p>'+
++  (!state.trial_verified?msg(state.ads_checked?"Для первой отправки откройте товары Avtorik и выберите проверку с фото MyDrop. Укажите ник магазина и проверьте одну модель.":"Для первой отправки Avtorik сначала сверьте все объявления в разделе «Опубликованные». Пока доступен только просмотр и проверка.","warn"):"")+
+   (state.trial_verified?input("feedDaily","Публикаций в день · 0 без ограничения · занято сегодня "+state.limit,watch?.policy?.limit??state.catalog_defaults.limit??1,"number",'min="0" max="10000" step="1"'):"")+
+   check("feedWatch","Продолжать проверку каждые 15 минут до остановки",!!watch)+
+   check("feedResume","При следующем запуске возобновлять выбранный режим после свежей сверки. Для автоотправки Edge сохранит вход в отдельном профиле на этом компьютере. «Стоп» или «Пауза» отменяют автозапуск.",!!watch?.resume)+
+@@ -876,7 +877,8 @@
+       (post?msg("Фото Telegram · пост № "+esc(post)+". Проверьте принадлежность фото одной модели, цвет и текст. Порядок выбранных фото соответствует экспорту.","warn"):"")+
+       area("fExtra","Дополнение на украинском без контактов и рекламы",post?sourceData.posts[post].extra:"")+area("fTerms","Доставка и возврат для этого раздела",p.terms)+
+       (post?"":check("fAuthor","Все выбранные фотографии я сделал сам."))+check("fConfirm","Я сверил цену, размеры, наличие, цвет, марку и подлинность. Товар новый. Выбранные фото относятся к этой расцветке, у меня есть право их публиковать.")+
+-      (p.guess&&r.candidate&&state.trial_verified?msg("Сегодня занято мест · "+p.used+". Лимит · "+(p.limit||"без ограничения")+". Цена включает наценку 150 грн без вычета комиссии.")+
++      (p.guess&&r.candidate&&(state.trial_verified||(!post&&r.key==="avtorik_shop"&&state.ads_checked))?
++        (!state.trial_verified?input("fFirstOwner","Первая публикация · ник вашего магазина на Shafa",state.nickname||"")+msg("Только одна карточка MyDrop. Общая отправка останется выключенной."):"")+msg("Сегодня занято мест · "+p.used+". Лимит · "+(p.limit||"без ограничения")+". Цена включает наценку 150 грн без вычета комиссии.")+
+         check("fKeepLogin","Использовать отдельный постоянный профиль Edge для входа в AutoSeller. В первый раз войдите в окне программы. Снятие галочки переключает разовые отправки на временный профиль, сохранённый профиль останется на компьютере.",!!state.edge_login)+button("Опубликовать только этот товар","supply_once","primary"):"")+
+       button("Сохранить проверку без отправки","supply_approve","")+'</div>';
+     $("#inspect_"+i)?.scrollIntoView({block:"center"});return;
+@@ -886,10 +888,11 @@
+     const {r,p}=inspected;
+     const once=act==="supply_once", extraSlot=!!p.limit&&p.used>=p.limit;
+     if(once){
++      if($("#fFirstOwner")&&!v("fFirstOwner").trim())throw Error("Укажите ник магазина на Shafa.");
+       if(extraSlot)throw Error("Дневной лимит исчерпан. Сегодня отправки остановлены.");
+       if(!yes("fConfirm")||!p.files.some((_,j)=>yes("pick_"+j)))throw Error("Выберите фото и подтвердите сведения о товаре.");
+     }
+-    const req={panel_epoch:state.panel_epoch,send:once,keepLogin:once&&yes("fKeepLogin"),owner:state.nickname,used:p.used,limit:p.limit,key:r.key,id:r.id,token:r.token,stamp:p.stamp,category:v("fCategory"),color:v("fColor"),brand:v("fBrand"),
++    const req={panel_epoch:state.panel_epoch,send:once,keepLogin:once&&yes("fKeepLogin"),owner:$("#fFirstOwner")?v("fFirstOwner").trim():state.nickname,first_av:once&&!state.trial_verified,used:p.used,limit:p.limit,key:r.key,id:r.id,token:r.token,stamp:p.stamp,category:v("fCategory"),color:v("fColor"),brand:v("fBrand"),
+       terms:v("fTerms"),extra:v("fExtra"),stock:$("#fUnits")?v("fUnits"):"",post:p.post,author:p.post?false:yes("fAuthor"),confirm:yes("fConfirm"),
+       images:p.files.map((_,j)=>j).filter(j=>yes("pick_"+j))};
+     if(once){
+--- a/test_guard.py
++++ b/test_guard.py
+@@ -120,7 +120,24 @@
+             self.assertRaises(site_run.CardIssue,d.check_ready,job)
+             ev.assert_not_called()
+ 
++    def test_offers(self):
++        base=cabinet.ROOT+'/active'
++        ctx,pg=self.context({})
++        raw=read([])
++        pg.evaluate.side_effect=[dict(raw,offer=True),dict(raw,offer=True),raw,raw]
++        self.assertEqual(cabinet.scan(ctx,self.abort)[1],{})
++        self.assertEqual(pg.keyboard.press.call_count,2)
++        ctx,pg=self.context({base:dict(raw,offer=True,blocked=True)})
++        self.assertRaises(Stop,cabinet.scan,ctx,self.abort)
++        pg.keyboard.press.assert_not_called()
++
++    def test_first_av(self):
++        self._one_item_restart(True)
++
+     def test_one_item_restart(self):
++        self._one_item_restart(False)
++
++    def _one_item_restart(self,pilot):
+         from autoseller.control import Control
+         from types import SimpleNamespace
+         import time
+@@ -130,7 +147,7 @@
+             terms='Відправка після підтвердження.'
+             with s.db:
+                 for k,v in [('catalog_defaults',dict(limit=1,terms=terms)),('shafa_owner','demo'),('checked_ads',True),('catalog_proof','demo')]:
+-                    s.put(k,v)
++                    if not pilot or k=='catalog_defaults':s.put(k,v)
+             row=product()
+             gid=row['id']
+             supply.persist(s,supply.AV,[row])
+@@ -139,7 +156,17 @@
+             ctrl.selection=dict(id=gid,token=row['token'],files=[meta],stamp=stamp)
+             req=dict(supply.automatic_fields(row),id=gid,key=row['key'],owner='demo',token=row['token'],stamp=stamp,
+                      terms=terms,author=False,confirm=True,images=[0],used=0,limit=1,send=True)
++            if pilot:
++                self.assertRaises(Stop,supply.one_request,ctrl,dict(req,first_av=True))
++                with s.db:s.put('checked_ads',True)
++                self.assertRaises(Stop,supply.one_request,ctrl,req)
++                self.assertRaises(Stop,supply.one_request,ctrl,dict(req,first_av=True,post='1'))
++                req['first_av']=True
+             data=supply.one_request(ctrl,req)
++            if pilot:
++                self.assertFalse(s.get('catalog_proof'))
++                self.assertRaises(Stop,supply.arm,ctrl,dict(send=True,keys=[supply.AV]))
++                self.assertRaises(Stop,queue_run.prepare,supply.SourceView(s,data['proof']),gid,'demo','create',profile=dict(data['policy'],first_av=False))
+             sent=[]
+             def submit(j):
+                 self.assertTrue(s.pending(gid))
+@@ -158,6 +185,7 @@
+             with patch.object(supply,'sync',side_effect=lambda c,b:supply.persist(s,supply.AV,[row])),patch.object(site_run,'Driver',return_value=driver):
+                 supply.send_one(ctrl,data)
+                 self.assertEqual(s.ad(gid)['id'],'1000901')
++                self.assertEqual(s.get('catalog_proof'),'demo')
+                 self.assertEqual(s.counts(),(1,1))
+                 self.assertRaises(Stop,supply.send_one,ctrl,data)
+                 self.assertEqual(len(sent),1)
