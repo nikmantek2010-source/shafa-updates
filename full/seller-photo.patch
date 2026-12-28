@@ -1,0 +1,446 @@
+--- a/autoseller/control.py
++++ b/autoseller/control.py
+@@ -621,6 +621,9 @@
+                 raise Stop("Дождитесь завершения операции или нажмите «Стоп».")
+             if self.stage and cmd not in ("confirm", "cancel"):
+                 raise Stop("Подтвердите или отмените открытую форму.")
++            if cmd=="supply_own":
++                if self.trial:raise Stop("Завершите проверку открытой формы.")
++                return supply.add_own(self,b)
+             if cmd=="supply_once":
+                 if self.trial or self.stage:raise Stop("Завершите проверку открытой формы.")
+                 validated=supply.one_request(self,b)
+--- a/autoseller/publish_form.js
++++ b/autoseller/publish_form.js
+@@ -252,9 +252,12 @@
+       /(?:власн|зроблен.{0,12}(?:мною|самостійн)|сво[єяї]|сделан.{0,12}мной)/i.test(text(e.labels?.[0]))&&
+       /фото/i.test(text(e.labels?.[0]))&&!/послуг|услуг|реклам|оплат|просув|бонус|умов|услов|догов|тариф|згод|соглас|розсил|підпис|акці|платн/i.test(text(e.labels?.[0])));
+     if(own.length>1)return no('declaration');
+-    if(own.length && !j.ownPhoto && (own[0].checked||own[0].required))return no('declaration');
+-    if(own.length && j.ownPhoto && !own[0].checked){
+-      if(step==='prepare' && usable(own[0]) && j.ownPhoto)own[0].click();
++    const label=own.length?text(own[0].labels?.[0]):'';
++    const mayConfirm=j.ownPhoto || (j.hasOwnPhoto && /(?:хоча б|як мінімум|щонайменше|хотя бы|не менш[е]|минимум)\s+(?:1|одн[оеу])\s+.{0,24}фото/i.test(label)
++      && !/(?:всі|усі|все|кожн|кажд|тільки|только)/i.test(label));
++    if(own.length && !mayConfirm && (own[0].checked||own[0].required))return no('declaration');
++    if(own.length && mayConfirm && !own[0].checked){
++      if(step==='prepare' && usable(own[0]))own[0].click();
+       else return no('declaration');
+     }
+   }
+--- a/autoseller/queue_run.py
++++ b/autoseller/queue_run.py
+@@ -107,10 +107,9 @@
+         job['other_ok']=profile['other'] and not e.get('no_other')
+     if op=='create' and photo_conflict(s,[x[1] for x in job['photos']]):
+         raise Stop('Один из снимков уже использован в другом объявлении или в незавершённой попытке.')
+-    licensed=bool(profile and profile.get('licensed') and job['state']=='Новий' and
+-                  set(e.get('photos',()))<=set(s.xml_files(p)))
+-    if not job['photos'] or (not external and not licensed and all(x[2] for x in job['photos'])):
+-        raise Stop('Добавьте своё фото или подтвердите авторство снимков XML в «Источниках».')
++    if not job['photos'] or (op=='create' and all(x[2] for x in job['photos'])):
++        from .supply import OWN_REQUIRED
++        raise Stop(OWN_REQUIRED)
+     if not e.get('checked') or not e.get('inventory') or not e.get('authentic') or not e.get('rights'):
+         raise Stop('Сверьте характеристики и права на снимки.')
+     job.update(owner=owner,op=op,units=d['units'],identity=current,sku=p['sku'],source_title=p['name'])
+--- a/autoseller/reconciliation.py
++++ b/autoseller/reconciliation.py
+@@ -62,7 +62,7 @@
+     s.put('outcome_'+gid,reason)
+ 
+ 
+-def plan(s,policy):
++def plan(s,policy,*,for_send=False):
+     """Rebuild from the latest complete feeds, never from a stale queue payload."""
+     from . import supply
+     batches=[]; linked=[]; skipped=Counter()
+@@ -84,11 +84,13 @@
+                 proof=s.get('approval_'+gid)
+                 if proof and not proof.get('automatic'):
+                     if proof.get('once'):reason='Только разовая отправка'
++                    elif for_send and not proof.get('own_files'):reason=supply.OWN_REQUIRED
+                     else:existing.append((key,row))
+                 elif not includes(policy,row):reason='Не включён в выбранный режим'
+                 else:
+                     why,fields=supply.screen(row)
+                     if not fields:reason=why
++                    elif for_send:reason=supply.OWN_REQUIRED
+                     else:current.append((key,row))
+             if reason:
+                 skipped[reason]+=1
+--- a/autoseller/site_run.py
++++ b/autoseller/site_run.py
+@@ -49,6 +49,7 @@
+     data['images']=[{'name':f'{i:02d}'+p.suffix,'size':p.stat().st_size}
+                     for i,(p,_,_) in enumerate(job['photos'],1)]
+     data['ownPhoto']=bool(job['photos']) and all(not supplier for _,_,supplier in job['photos'])
++    data['hasOwnPhoto']=any(not supplier for _,_,supplier in job['photos'])
+     data['restock']=job.get('restock') is True
+     data['smart']=job['op']=='create'
+     data['families']={k:v[1] for k,v in prefill.details.OPTIONS.items()}
+--- a/autoseller/supply.py
++++ b/autoseller/supply.py
+@@ -350,6 +350,18 @@
+                 if s.ad(gid):s.log('review','Товар пропал из Avtorik. Нулевой остаток не подтверждён.',gid)
+         s.put('feed_'+key,dict(items=latest,at=at,received=len(rows)))
+         s.log('sync',NAMES[key]+' · получено '+str(len(rows))+', новых '+str(len(set(latest)-set(old))))
++def source_error(key,ex):
++    if isinstance(ex,Stop):return str(ex)
++    host="mydrop.com.ua" if key==AV else "t.me"
++    text=str(ex).upper()
++    if any(code in text for code in ("ERR_NAME_NOT_RESOLVED","DNS_PROBE_FINISHED_NXDOMAIN","ERR_DNS_")):
++        return f"Ошибка DNS · не найден адрес {host}. Проверьте доступ к сайту на этом ПК."
++    if "ERR_INTERNET_DISCONNECTED" in text:return "Нет подключения к интернету."
++    if "ERR_CONNECTION_REFUSED" in text:return f"Сайт {host} отклонил соединение."
++    if "ERR_TIMED_OUT" in text or type(ex).__name__=="TimeoutError":
++        return f"Превышено время ожидания ответа от {host}."
++    return type(ex).__name__+' · проверьте доступ и разметку каталога'
++
+ def failure(s,key,msg):
+     with s.lock,s.db:
+         s.put('feed_'+key,dict(s.get('feed_'+key,{}),error=msg))
+@@ -390,7 +402,7 @@
+                         with c.lock,s.db:s.put('history_'+key,history)
+                 except Exception as ex:
+                     check(c.abort)
+-                    failure(s,key,str(ex) if isinstance(ex,Stop) else type(ex).__name__+' · проверьте доступ и разметку каталога')
++                    failure(s,key,source_error(key,ex))
+                 finally:p.close()
+         finally:browser.close()
+     c.message='Обновление завершено. Доступ и число товаров показаны у каждого поставщика.'
+@@ -472,6 +484,41 @@
+             files=[base64.b64encode((c.store.home/'photo'/(x['file'].split('.')[0]+'.thumb')).read_bytes()).decode() for x in files],
+             stamp=c.selection['stamp'],brand=brands.match(row['title'],catalog.BRANDS))
+ 
++OWN_REQUIRED="Нужно хотя бы одно собственное фото этой модели и расцветки. Фото поставщика не засчитывается."
++
++def add_own(c,b):
++    """A local upload is scoped to a live preview, never to a filename supplied by the client."""
++    import base64
++    from .control import incoming
++    from . import connect
++    selected=c.selection
++    row=live(c.store,b)
++    if not selected or (selected["id"],selected["token"],selected["stamp"])!=(row["id"],row["token"],b.get("stamp")) or not 0<=time.time()-selected["stamp"]<900:
++        raise Stop("Откройте карточку заново. Срок проверки истёк.")
++    files=selected['files']
++    if sum(x.get('local_upload') is True for x in files)>=10:raise Stop("Можно добавить до 10 собственных фото.")
++    folder=c.store.home/'photo'
++    raw=incoming(b.get('data'),connect.MAX_PHOTO)
++    # Do not forward camera location or any other private metadata.
++    from PIL import Image, ImageOps
++    import io
++    try:
++        with Image.open(io.BytesIO(raw),formats=('JPEG','PNG','WEBP')) as im:
++            if getattr(im,'is_animated',False) or im.width*im.height>connect.MAX_PIXELS:
++                raise Stop('Слишком большое или анимированное изображение.')
++            image=ImageOps.exif_transpose(im).convert('RGB')
++            image.info.clear()
++            buf=io.BytesIO()
++            image.save(buf,'JPEG',quality=95)
++    except Stop:raise
++    except Exception:raise Stop("Выберите обычное фото JPEG, PNG или WebP.") from None
++    meta=connect.inspect_image(buf.getvalue(),folder)
++    if unique_photos(folder,files+[meta])[-1] is not meta:
++        raise Stop("Этот снимок уже есть в карточке или совпадает с фото поставщика.")
++    thumb=base64.b64encode((folder/(meta['file'].split('.')[0]+'.thumb')).read_bytes()).decode()
++    files.append(dict(meta,local_upload=True,supplier=False))
++    return dict(index=len(files)-1,thumb=thumb)
++
+ def approve(c,b,*,once=False):
+     from . import catalog,details
+     from .store import sanitize
+@@ -498,13 +545,18 @@
+     indexes=b.get('images',[])
+     if not indexes or len(indexes)>10 or any(type(x)!=int or not 0<=x<len(selected['files']) for x in indexes) or len(set(indexes))!=len(indexes):
+         raise Stop('Выберите фото одной расцветки.')
++    chosen=[selected['files'][x] for x in indexes]
++    own=[x['file'] for x in chosen if x.get('local_upload') is True]
++    if own and b.get('own_confirm') is not True:raise Stop("Подтвердите авторство добавленных фото.")
++    if once and not own:raise Stop(OWN_REQUIRED)
++    if len(unique_photos(s.home/'photo',chosen))!=len(chosen):raise Stop("Выберите разные фото.")
+     qty=row['qty'] if key==AV else stock(b.get('stock',''))
+     if not qty or not any(qty.values()) or not size_set(qty)<=size_set(row['sizes']):raise Stop('Укажите фактический остаток для размеров из источника, по одному на строку.')
+     group=GROUP[key]
+     proof=dict(post=selected.get('post'),key=key,id=gid,token=row['token'],title=row['title'],sku=row['sku'],category=category,color=color,
+-        colors=row['colors'],brand=brand,terms=terms,files=[selected['files'][x] for x in indexes],qty=qty,
++        colors=row['colors'],brand=brand,terms=terms,files=chosen,own_files=own,qty=qty,
+         automatic=b.get('automatic') is True,at=time.time(),price=row['price'],section=SECTIONS[group],extra=sanitize(b.get('extra',''),1200),
+-        stock_key=stock_key(row),image_urls=row['pics'] if key==AV else [],self_made=b.get('author') is True)
++        stock_key=stock_key(row),image_urls=row['pics'] if key==AV else [],self_made=len(own)==len(chosen))
+     if once:
+         proof['once']=True
+         c.selection=None
+@@ -512,7 +564,7 @@
+     with s.db:
+         s.put('terms_'+group,terms)
+         s.put('approval_'+gid,proof)
+-        s.put('outcome_'+gid,'Проверено. Ожидает разрешения на отправку.')
++        s.put('outcome_'+gid,'Проверено. Ожидает разрешения на отправку.' if own else OWN_REQUIRED)
+         s.log('review','Проверены остатки и фото · '+NAMES[key],gid)
+     c.selection=None
+ 
+@@ -584,7 +636,9 @@
+         if not d['quote'] or d['quote']['price']!=row['sale']:raise Stop('Не подтверждена цена дроп + 150.')
+         return p,e,d
+     def row(self,gid):return dict(queue=True,hold='')
+-    def media(self,gid):return [dict(f,supplier=not self.a['self_made']) for f in self.a['files']]
++    def media(self,gid):
++        own=set(self.a.get('own_files',()))
++        return [dict(f,supplier=not (f.get('local_upload') is True and f['file'] in own)) for f in self.a['files']]
+     def xml_files(self,p):return []
+     def reserve(self,gid,*args,**kw):
+         p=self.read(gid)[0]
+@@ -604,7 +658,7 @@
+     pilot=not s.get('catalog_proof')
+     if pilot:
+         if b.get('first_av') is not True or s.counts()[0] or b.get('post'):
+-            raise Stop('Первая проверка Avtorik доступна отдельно, только с фото MyDrop и свободным дневным лимитом.')
++            raise Stop('Первая проверка Avtorik доступна отдельно, со своим фото и свободным дневным лимитом.')
+     elif s.get('shafa_owner')!=owner or s.get('catalog_proof')!=owner:
+         raise Stop('Проверьте магазин.')
+     row=live(s,b)
+@@ -682,7 +736,7 @@
+     def work(edge):
+         done=0
+         with c.lock,s.db:
+-            todo,linked,skipped=recon.plan(s,policy)
++            todo,linked,skipped=recon.plan(s,policy,for_send=True)
+         started=time.time()
+         summary=dict(at=started,ready=len(todo)-linked,created=0,linked=linked,
+             failed=[],skipped=dict(skipped),used=s.counts()[0],limit=policy['limit'],finished=False)
+@@ -759,7 +813,9 @@
+         c.message=f'Сверка завершена. Новых объявлений · {done}. За день занято · {used} из {cap or "∞"}. В очереди на старте · {ready}.'
+         if cap and used>=cap:c.message+=' Дневной лимит исчерпан. Новые отправки приостановлены.'
+         elif not ready:c.message+=' Нет подходящих непривязанных товаров для этого режима.'
+-        if skipped:c.message+=' Пропуски · '+', '.join(f'{k} ({v})' for k,v in skipped.most_common(3))+'.'
++        if skipped[OWN_REQUIRED]:c.message+=f' Ожидают своего фото · {skipped[OWN_REQUIRED]}.'
++        other_skips=[(k,v) for k,v in skipped.most_common() if k!=OWN_REQUIRED]
++        if other_skips:c.message+=' Пропуски · '+', '.join(f'{k} ({v})' for k,v in other_skips[:3])+'.'
+         if failed:c.message+=' Не удалось обновить · '+', '.join(failed)
+         with c.lock,s.db:
+             s.put('last_supply_check',dict(at=time.time(),ready=ready,created=done,linked=linked,failed=failed,skipped=dict(skipped),used=used,limit=cap,finished=True))
+--- a/test_daily_work.py
++++ b/test_daily_work.py
+@@ -89,10 +89,20 @@
+         self.ctrl.api('pause',{})
+         self.assertIsNone(self.s.get('catalog_resume'))
+     def test_quota_and_verification(self):
+-        policy=self.arm(backfill=True)
+         s=self.s
+         f.persist(s,f.AV,[self.old,row(100)])
+         photo=connect.inspect_image(pix(),s.home/'photo')
++        # Two owner-reviewed cards compete for a single slot.
++        for num,color in ((200,"red"),(100,"green")):
++            import time,base64
++            item=s.get('feed_'+f.AV)['items'][row(num)['id']]
++            stamp=time.time()
++            self.ctrl.selection=dict(id=item['id'],token=item['token'],files=[photo],stamp=stamp)
++            req=dict(f.automatic_fields(item),key=f.AV,id=item["id"],token=item["token"],stamp=stamp,
++                     images=[1],terms='Доставка поштою.',confirm=True,own_confirm=True)
++            self.ctrl.api('supply_own',dict(req,data=base64.b64encode(pix(color)).decode()))
++            self.ctrl.api('supply_approve',req)
++        policy=self.arm(backfill=True)
+         clicks=[]
+         driver=SimpleNamespace(prepare=lambda j:None,check_ready=lambda j:None,commit=lambda j:clicks.append(j['id']) or True,
+             result=lambda j:dict(url='https://shafa.ua/uk/item/12345678',ids=['12345678'],title=j['title'],sellers=['demo'],
+@@ -106,6 +116,28 @@
+             self.assertEqual(len(clicks),1)
+             self.assertEqual(s.get('last_supply_check')['created'],0)
+             self.assertEqual(s.ad(self.old['id'])['id'],'12345678')
++    def test_automatic_discovery_without_own_photo(self):
++        policy=self.arm(backfill=True)
++        with patch.object(f,'gallery',side_effect=AssertionError),patch.object(site_run,'Driver',side_effect=AssertionError):
++            f.publish(self.ctrl,policy)
++        scan=self.s.get('last_supply_check')
++        self.assertEqual(scan['skipped'][f.OWN_REQUIRED],1)
++        self.assertEqual(scan['ready'],0)
++        self.assertFalse(self.s.pending(self.old['id']))
++        self.assertIn("Ожидают своего фото · 1",self.ctrl.message)
++
++    def test_dns_failures_never_refresh_stock_or_expose_urls(self):
++        for key,host in ((f.AV,'mydrop.com.ua'),('brand4men','t.me')):
++            msg=f.source_error(key,Exception("net::ERR_NAME_NOT_RESOLVED at https://private.invalid/?id=private"))
++            self.assertIn('DNS',msg)
++            self.assertIn(host,msg)
++            self.assertNotIn("private",msg)
++        f.failure(self.s,f.AV,msg)
++        self.assertRaises(Stop,f.live,self.s,self.old)
++        self.assertIn(self.old['id'],self.s.get('feed_'+f.AV)['items'])
++        f.persist(self.s,f.AV,[self.old])
++        self.assertEqual(f.live(self.s,self.old)['id'],self.old['id'])
++
+     def test_photo_recompression(self):
+         folder=self.s.home/'photo'
+         files=[connect.inspect_image(pix(c,fmt),folder) for c,fmt in [('blue','PNG'),('blue','JPEG'),('red','JPEG')]]
+--- a/test_guard.py
++++ b/test_guard.py
+@@ -162,6 +162,17 @@
+                 self.assertRaises(Stop,supply.one_request,ctrl,req)
+                 self.assertRaises(Stop,supply.one_request,ctrl,dict(req,first_av=True,post='1'))
+                 req['first_av']=True
++            import base64
++            with self.assertRaisesRegex(Stop,"собственное фото"):supply.one_request(ctrl,dict(req,author=True))
++            def add(color,**extra):
++                return ctrl.api('supply_own',dict(req,data=base64.b64encode(pix(color)).decode(),**extra))
++            self.assertRaises(Stop,add,'red',token='wrong')
++            self.assertRaises(Stop,add,'blue')
++            item=add('red')
++            self.assertEqual(item['index'],1)
++            self.assertRaises(Stop,add,'red')
++            self.assertRaises(Stop,supply.one_request,ctrl,dict(req,images=[1]))
++            req.update(own_confirm=True,images=[1])
+             data=supply.one_request(ctrl,req)
+             if pilot:
+                 self.assertFalse(s.get('catalog_proof'))
+@@ -175,7 +186,7 @@
+                 self.assertEqual(j['brand'],'Essentials')
+                 self.assertEqual(j['category'],'Брюки')
+                 self.assertEqual(j['av_row']['id'],gid)
+-                self.assertTrue(j['photos'][0][2])
++                self.assertFalse(j['photos'][0][2])
+                 sent.append(j)
+                 return True
+             driver=SimpleNamespace(prepare=lambda j:None, check_ready=lambda j:None,commit=submit,
+--- a/tests/publish_dialog.cjs
++++ b/tests/publish_dialog.cjs
+@@ -9,9 +9,9 @@
+   let d = null, clock = 0, timeout, delayed, unblock;
+   const status={panel_epoch:2, revision:6, nickname:'test', busy:'',limit:0};
+   const calls=[], btn={isConnected:true};
+-  const fields={fKeepLogin:false,fConfirm:true, pick_0:true, pick_1:false, fAuthor:false, fCategory:'Брюки', fColor:'Сірий', fBrand:'Test', fTerms:'Умови', fExtra:''};
++  const fields={fKeepLogin:false,fConfirm:true, pick_0:true, pick_1:false, pick_2:true, fAuthor:true, fCategory:'Брюки', fColor:'Сірий', fBrand:'Test', fTerms:'Умови', fExtra:''};
+   const inspected={r:{id:'demo-id',title:'Штани <tag>',sale:1450,qty:{M:1,L:2,XL:2,S:0},token:'test',key:'avtorik_shop'},
+-    p:{used:0,limit:1,stamp:123,files:['one','two']}};
++    p:{used:0,limit:1,stamp:123,locals:[2],files:['one','two']}};
+   const ctx={state:{...status},inspected,shutdown:false,disconnected:false,
+     yes:k=>fields[k], v:k=>fields[k], $:()=>null, money:n=>n+' грн',refresh:async()=>{},window:{scrollTo(){}},
+     setTimeout(cb,n){timeout=cb; assert.equal(n,600000);return 1},clearTimeout(){timeout=null},
+@@ -47,8 +47,11 @@
+   f.release();await p;
+   assert.equal(f.calls.length,1);
+   const [act,req]=f.calls[0];assert.equal(act,'supply_once');assert.equal(req.id,'demo-id');
+-  assert.deepEqual([...req.images],[0]);assert.equal(req.panel_epoch,2);
+-  assert.equal(req.keepLogin,false);assert.equal(req.author,false);
++  assert.deepEqual([...req.images],[2,0]);assert.equal(req.panel_epoch,2);
++  assert.equal(req.keepLogin,false);assert.equal(req.own_confirm,true);
++  f=setup();f.fields.pick_2=false;await assert.rejects(f.start(),/собственное фото/);assert(!f.d);
++  f=setup();f.fields.fAuthor=false;await assert.rejects(f.start(),/авторство/);assert(!f.d);
++  f=setup();p=f.start();f.fields.pick_0=false;f.d.buttons[1].onclick();await assert.rejects(p,/устарела/);assert(!f.calls.length);
+   for (const diff of [{panel_epoch:3},{nickname:'changed'},{revision:7},{busy:'supply_sync'}]){
+     f=setup();p=f.start();Object.assign(f.status,diff);f.d.buttons[1].onclick();
+     await assert.rejects(p,/Данные изменились/);assert.equal(f.calls.length,0);
+--- a/ui/app.js
++++ b/ui/app.js
+@@ -797,12 +797,12 @@
+       x.examples.map(y=>'<div class="spread"><span>'+esc(y.title)+'</span><small>'+esc(y.sale?money(y.sale):"Нет дроп-цены")+' · '+(y.units==null?"Уточнить остатки":y.units+" шт.")+'</small></div>').join(""):msg("Обновите данные поставщика.","warn")):"")).join("")+'</section>').join("")+
+   (last?'<section class="card stack"><h2>Последний цикл отправки · '+(last.finished===false?"не завершён · ":"")+''+esc(new Date(last.at*1000).toLocaleString())+'</h2><p>К проверке · '+last.ready+' · подтверждено новых · '+last.created+' · занято за день · '+last.used+' из '+(last.limit||"∞")+'</p>'+Object.entries(last.skipped).map(([reason,n])=>'<div>'+esc(reason)+' · '+n+'</div>').join("")+(last.failed.length?msg("Не обновлены · "+esc(last.failed.join(", ")),"warn"):"")+'</section>':"")+
+   '<section class="card stack"><p>Один профиль Shafa · три раздела. При обновлении запрашиваются только отмеченные источники. Brand4Men публикуется по XML, чтобы исключить повтор по посту.</p>'+
+-  (!state.trial_verified?msg(state.ads_checked?"Для первой отправки откройте товары Avtorik и выберите проверку с фото MyDrop. Укажите ник магазина и проверьте одну модель.":"Для первой отправки Avtorik сначала сверьте все объявления в разделе «Опубликованные». Пока доступен только просмотр и проверка.","warn"):"")+
++  (!state.trial_verified?msg(state.ads_checked?"Для первой отправки откройте товары Avtorik и сверьте модель с MyDrop и добавьте свой снимок. Укажите ник магазина.":"Для первой отправки Avtorik сначала сверьте все объявления в разделе «Опубликованные». Пока доступен только просмотр и проверка.","warn"):"")+
+   (state.trial_verified?input("feedDaily","Публикаций в день · 0 без ограничения · занято сегодня "+state.limit,watch?.policy?.limit??state.catalog_defaults.limit??1,"number",'min="0" max="10000" step="1"'):"")+
+   check("feedWatch","Продолжать проверку каждые 15 минут до остановки",!!watch)+
+   check("feedResume","При следующем запуске возобновлять выбранный режим после свежей сверки. Для автоотправки Edge сохранит вход в отдельном профиле на этом компьютере. «Стоп» или «Пауза» отменяют автозапуск.",!!watch?.resume)+
+   (state.trial_verified?check("feedSend","Разрешаю отправку проверенных мною карточек выбранных поставщиков в "+state.nickname+" и обновление цены и остатков, включая снятие при нуле. При запуске сохраняется указанный выше дневной лимит.",!!watch?.send):msg("Отправка доступна после подтверждения первой карточки в «Автопубликации». Загрузка товаров работает независимо."))+
+-  (state.trial_verified?check("feedNew","Включить также новые поступления после первой сверки. Подтверждаю права на фото, подлинность и новое состояние для выбранных поставщиков. Только точные остатки, одна расцветка, известный бренд и категория.",!!Object.keys(watch?.policy?.since||{}).length):"")+
++  (state.trial_verified?check("feedNew","Включить также новые поступления после первой сверки. Без собственного снимка товар останется на проверке. Подтверждаю права на фото, подлинность и новое состояние для выбранных поставщиков. Только точные остатки, одна расцветка, известный бренд и категория.",!!Object.keys(watch?.policy?.since||{}).length):"")+
+   (state.trial_verified?check("feedAll","Включить также старые товары, которых нет в магазине. Условия выше подтверждаю и для них. Общий дневной лимит. Brand4Men запускается отдельно по XML.",!!watch?.policy?.backfill):"")+
+   '<div>'+button("Обновить выбранные источники","supply_sync","primary")+(state.diagnostic_available?button("Сохранить отчёт проверки","trial_report"):"")+'</div></section><div id="sourceRows"></div></div>';
+ }
+@@ -823,7 +823,7 @@
+       (Object.keys(r.tiers||{}).length?msg("Разные цены по размерам. Отправка приостановлена. "+esc(Object.entries(r.tiers).map(([k,n])=>k+" · "+n+" → "+(n+150)+" ₴").join(", ")),"warn"):"")+
+       avOptions(r,i)+'<details><summary>Подробнее</summary><p style="white-space:pre-wrap">'+esc(r.body)+'</p></details>'+
+       '<div class="row"><a rel="noreferrer" target="_blank" href="'+esc(r.url)+'">Открыть источник ↗</a>'+
+-      (r.fresh&&r.key!=="brand4men"&&r.price&&r.sizes.length&&r.stock!=="out"?button(r.choices?.length?"Проверить только с фото MyDrop":"Проверить фото и остатки","supply_preview","","data-index="+i):"")+
++      (r.fresh&&r.key!=="brand4men"&&r.price&&r.sizes.length&&r.stock!=="out"?button(r.choices?.length?"Сверить с MyDrop и добавить фото":"Проверить фото и остатки","supply_preview","","data-index="+i):"")+
+       '</div><p>'+esc(r.outcome)+'</p><div id="inspect_'+i+'"></div></div>';
+     }).join("")+'</section>';
+ }
+@@ -868,15 +868,15 @@
+     const p=await api(act,{id:r.id,key:r.key,token:r.token,post,av_rev:sourceData.av_rev});
+     p.post=post;
+     if(view!=="suppliers"||sourceData?.rows[i]!==r)return;
+-    drawSource();inspected={r,p};
++    drawSource();inspected={r,p};p.locals=[];
+     const options=a=>Object.fromEntries(["",...a].map(k=>[k,k||"Выберите"]));
+-    $("#inspect_"+i).innerHTML='<div class="stack"><div class="row">'+p.files.map((img,j)=>'<label><img width="130" src="data:image/jpeg;base64,'+img+'"><input type="checkbox" id="pick_'+j+'"> '+(j+1)+'</label>').join("")+'</div>'+
++    $("#inspect_"+i).innerHTML='<div class="stack"><label>Свои фото этой модели и расцветки · до 10 шт. Первое выбранное станет главным.<input type="file" id="fOwn" accept="image/jpeg,image/png,image/webp" multiple></label><div class="row" id="localShots"></div><div class="small">Фото поставщика для сверки. Они не заменяют собственный снимок.</div><div class="row">'+p.files.map((img,j)=>'<label><img width="130" src="data:image/jpeg;base64,'+img+'"><input type="checkbox" id="pick_'+j+'"> '+(j+1)+'</label>').join("")+'</div>'+
+       sel("fCategory","Категория",options(p.categories),p.guess?.category||"")+sel("fColor","Цвет выбранных фото",options(p.palette),p.guess?.color||"")+
+       input("fBrand","Марка по ярлыку или «Без бренду»",p.brand,"text",'list="brandDirectory"')+
+       (r.key==="avtorik_shop"?"":area("fUnits","Проверенный остаток выбранного цвета по размерам на один час","","S - 2\nM - 1"))+
+       (post?msg("Фото Telegram · пост № "+esc(post)+". Проверьте принадлежность фото одной модели, цвет и текст. Порядок выбранных фото соответствует экспорту.","warn"):"")+
+       area("fExtra","Дополнение на украинском без контактов и рекламы",post?sourceData.posts[post].extra:"")+area("fTerms","Доставка и возврат для этого раздела",p.terms)+
+-      (post?"":check("fAuthor","Все выбранные фотографии я сделал сам."))+check("fConfirm","Я сверил цену, размеры, наличие, цвет, марку и подлинность. Товар новый. Выбранные фото относятся к этой расцветке, у меня есть право их публиковать.")+
++      check("fAuthor","Я сам сделал выбранные снимки из раздела «Свои фото».")+check("fConfirm","Я сверил цену, размеры, наличие, цвет, марку и подлинность. Товар новый. Выбранные фото относятся к этой расцветке, у меня есть право их публиковать.")+
+       (p.guess&&r.candidate&&(state.trial_verified||(!post&&r.key==="avtorik_shop"&&state.ads_checked))?
+         (!state.trial_verified?input("fFirstOwner","Первая публикация · ник вашего магазина на Shafa",state.nickname||"")+msg("Только одна карточка MyDrop. Общая отправка останется выключенной."):"")+msg("Сегодня занято мест · "+p.used+". Лимит · "+(p.limit||"без ограничения")+". Цена включает наценку 150 грн без вычета комиссии.")+
+         check("fKeepLogin","Использовать отдельный постоянный профиль Edge для входа в AutoSeller. В первый раз войдите в окне программы. Снятие галочки переключает разовые отправки на временный профиль, сохранённый профиль останется на компьютере.",!!state.edge_login)+button("Опубликовать только этот товар","supply_once","primary"):"")+
+@@ -886,26 +886,32 @@
+   if(act==="supply_approve"||act==="supply_once"){
+     if(!inspected)throw Error("Повторно откройте товар.");
+     const {r,p}=inspected;
++    if(p.uploading)throw Error("Дождитесь проверки фотографий.");
++    const images=[...(p.locals||[]).filter(j=>yes("pick_"+j)), ...p.files.map((_,j)=>j).filter(j=>yes("pick_"+j))];
++    const ownCount=images.filter(j=>j>=p.files.length).length;
+     const once=act==="supply_once", extraSlot=!!p.limit&&p.used>=p.limit;
+     if(once){
+       if($("#fFirstOwner")&&!v("fFirstOwner").trim())throw Error("Укажите ник магазина на Shafa.");
+       if(extraSlot)throw Error("Дневной лимит исчерпан. Сегодня отправки остановлены.");
+-      if(!yes("fConfirm")||!p.files.some((_,j)=>yes("pick_"+j)))throw Error("Выберите фото и подтвердите сведения о товаре.");
++      if(!ownCount)throw Error("Добавьте хотя бы одно собственное фото. Фото поставщика не засчитывается.");
+     }
++    if(!yes("fConfirm")||!images.length)throw Error("Выберите фото и подтвердите сведения о товаре.");
++    if(images.length>10)throw Error("Выберите не более 10 фото.");
++    if(ownCount&&!yes("fAuthor"))throw Error("Подтвердите авторство собственных снимков.");
+     const req={panel_epoch:state.panel_epoch,send:once,keepLogin:once&&yes("fKeepLogin"),owner:$("#fFirstOwner")?v("fFirstOwner").trim():state.nickname,first_av:once&&!state.trial_verified,used:p.used,limit:p.limit,key:r.key,id:r.id,token:r.token,stamp:p.stamp,category:v("fCategory"),color:v("fColor"),brand:v("fBrand"),
+-      terms:v("fTerms"),extra:v("fExtra"),stock:$("#fUnits")?v("fUnits"):"",post:p.post,author:p.post?false:yes("fAuthor"),confirm:yes("fConfirm"),
+-      images:p.files.map((_,j)=>j).filter(j=>yes("pick_"+j))};
++      terms:v("fTerms"),extra:v("fExtra"),stock:$("#fUnits")?v("fUnits"):"",post:p.post,own_confirm:ownCount>0&&yes("fAuthor"),confirm:yes("fConfirm"),images};
+     if(once){
+       const sizes=Object.entries(r.qty||{}).filter(([,n])=>n>0).map(([k,n])=>k+" × "+n).join(", ");
+       if(!await confirmPublication(el,"Опубликовать только «"+r.title+"» за "+money(r.sale)+" в магазине "+req.owner+"?\n"+
+-        [req.brand,req.color,sizes,"Фото · "+req.images.length].filter(Boolean).join(" · ")+
++        [req.brand,req.color,sizes,"Фото · "+req.images.length+" (своих · "+ownCount+")"].filter(Boolean).join(" · ")+
+         "\nДругие товары не будут отправлены.","Опубликовать один товар"))return;
+-      if(inspected?.r!==r || inspected?.p!==p || !yes("fConfirm"))
++      if(inspected?.r!==r || inspected?.p!==p || !yes("fConfirm") || !yes("fAuthor") || p.uploading ||
++          [...p.locals,...p.files.map((_,j)=>j)].filter(j=>yes("pick_"+j)).join()!==images.join())
+         throw Error("Проверка товара устарела. Повторно откройте товар.");
+     }
+     await api(act,req);
+     if(once){inspected=null;sourceData=null;sourceKey="";window.scrollTo(0,0);return refresh();}
+-    await showSource(sourceKey,false);toast("Проверка сохранена. Для отправки отдельно разрешите её при обновлении источников.");
++    await showSource(sourceKey,false);toast(ownCount?"Проверка сохранена. Для отправки отдельно разрешите её при обновлении источников.":"Сохранено без отправки. Для публикации требуется своё фото.");
+   }
+ }
+ 
+@@ -1694,6 +1700,28 @@
+   }
+ });
+ document.addEventListener("change", async (event) => {
++  if(event.target.id==="fOwn" && inspected){
++    const {r,p}=inspected, input=event.target;
++    if(p.uploading)return;
++    p.uploading=true;input.disabled=true;
++    try{
++      $("#fAuthor").checked=false;$("#fConfirm").checked=false;
++      for(const file of [...input.files]){
++        if(file.size>10000000)throw Error("Размер каждого фото не должен превышать 10 МБ.");
++        const data=await b64(file);
++        if(inspected?.p!==p||!input.isConnected)return;
++        const item=await api("supply_own",{id:r.id,key:r.key,token:r.token,stamp:p.stamp,data});
++        if(inspected?.p!==p||!input.isConnected)return;
++        p.locals.push(item.index);
++        const el=document.createElement("label"),img=document.createElement("img"),pick=document.createElement("input");
++        img.width=130;img.src="data:image/jpeg;base64,"+item.thumb;img.alt="Свой снимок "+p.locals.length;
++        pick.type="checkbox";pick.checked=true;pick.id="pick_"+item.index;
++        el.append(img,pick," Свой снимок "+p.locals.length);$("#localShots").append(el);
++      }
++    }catch(err){toast(err.message,true);}
++    finally{p.uploading=false;input.value="";input.disabled=false;}
++    return;
++  }
+   if(event.target.dataset?.fact){
+     const key=event.target.dataset.fact;
+     fieldEdits[key]=$$('#factRows input[data-fact="'+key+'"]:checked').map(el=>el.value);
