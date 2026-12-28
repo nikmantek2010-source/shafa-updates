@@ -1,0 +1,75 @@
+--- a/autoseller/reconciliation.py
++++ b/autoseller/reconciliation.py
+@@ -105,3 +105,35 @@
+             break
+     todo=linked+[x for group in zip_longest(*batches) for x in group if x]
+     return todo,len(linked),skipped
++
++
++def read_report(s,keys):
++    """Count live, unlinked candidates without modifying the publication ledger."""
++    from . import supply
++    now=time.time()
++    counts=Counter()
++    for key in keys:
++        if key=='brand4men':continue  # separate XML workflow
++        data=s.get('feed_'+key,{})
++        at=data.get('at') or 0
++        if data.get('error') or not 0<=now-at<3600:
++            counts['failed']+=1
++            continue
++        for gid,row in data.get('items',{}).items():
++            if row.get('seen')!=at:continue
++            if s.pending(gid):counts['pending']+=1
++            elif s.ad(gid):counts['linked']+=1
++            elif row.get('stock')=='out':counts['out']+=1
++            elif not supply.fresh_counts(row):counts['unknown']+=1
++            elif not any(row['qty'].values()):counts['out']+=1
++            elif supply.screen(row)[1]:counts['candidate']+=1
++            else:counts['review']+=1
++    message='Отправка выключена. Только сверка поставщиков.'
++    if 'brand4men' in keys:message+=' Brand4Men публикуется отдельно через XML.'
++    if any(k!='brand4men' for k in keys):
++        message+=f" Предварительно подходят без привязки · {counts['candidate']}."
++    for code,label in [('pending','Нужно проверить прошлую отправку'),('linked','Уже привязаны'),
++                       ('unknown','Нет точных остатков'),('out','Нет в наличии'),
++                       ('review','Нужна проверка данных'),('failed','Недоступные источники')]:
++        if counts[code]:message+=f' {label} · {counts[code]}.'
++    return message
+--- a/autoseller/control.py
++++ b/autoseller/control.py
+@@ -1119,7 +1119,10 @@
+                     supply.sync(self,b)
+                     prefill.check(self.abort)
+                     if b.get("send"):supply.publish(self,b["policy"])
+-                    else:self.message+=" Только чтение. Отправка на Shafa выключена."
++                    else:
++                        with self.lock,s.db:
++                            self.message=supply.recon.read_report(s,b["keys"])+" "+self.message
++                            s.log("sync",self.message)
+                 except Exception as exc:
+                     self.message=str(exc) if isinstance(exc,Stop) else "Не завершена сверка поставщиков · "+type(exc).__name__
+                     with self.lock:
+--- a/test_daily_work.py
++++ b/test_daily_work.py
+@@ -35,6 +35,20 @@
+         with patch.object(self.ctrl,'enqueue',return_value={}):
+             self.ctrl.api('supply_sync',dict(self.req,**kw))
+         return self.ctrl.supply_watch['policy']
++    def test_read_only_supply_counts(self):
++        f.persist(self.s,f.AV,[row(201,'XL - 0'),row(202,'M'),self.old])
++        def report():return f.recon.read_report(self.s,[f.AV,'brand4men'])
++        before=self.s.db.total_changes
++        for fragment in ('Отправка выключена','без привязки · 1','Нет точных остатков · 1','Нет в наличии · 1','XML'):
++            self.assertIn(fragment,report())
++        self.assertEqual(before,self.s.db.total_changes)
++        self.s.reserve(self.old['id'],'create','seal',1)
++        self.assertIn('без привязки · 0',report())
++        self.assertIn('прошлую отправку · 1',report())
++        f.failure(self.s,f.AV,'offline')
++        self.assertIn('Недоступные источники · 1',report())
++        self.assertNotIn('Нет в наличии',report())
++
+     def test_lower_id_survives_restart_and_cap(self):
+         self.arm()
+         self.ctrl.close()
